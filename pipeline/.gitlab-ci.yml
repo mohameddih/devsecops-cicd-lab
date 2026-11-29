@@ -1,0 +1,344 @@
+# =====================================================================
+#  DevSecOps pipeline - OWASP Juice Shop (GitLab CI, self-hosted runners)
+# =====================================================================
+#  MODE: "observe" by default -> every scanner runs and saves its report,
+#  but findings do NOT block the pipeline (Juice Shop is vulnerable on
+#  purpose, so strict gates would fail on day one).
+#  To switch to "enforce" mode: Settings > CI/CD > Variables >
+#  add ENFORCE_GATES = true. Then any gate failure stops the pipeline.
+#
+#  RUNNERS: jobs run on two hardened, self-hosted runners:
+#   - "sandbox" (untagged jobs): scans, canary, DAST, signing
+#   - "builder" (tag: builder, protected branches only): image build
+#  Heavy jobs (build, image scan, DAST, sign) run only on the default
+#  branch or on manual runs; merge requests run the source scans only.
+# =====================================================================
+
+variables:
+  ENFORCE_GATES: "false"
+
+  # --- Tool images: pinned versions (supply-chain control, OWASP CICD-SEC-3) ---
+  # Next hardening step: append @sha256:<digest> to each image after checking it.
+  # Trivy: 0.69.4, 0.69.5, 0.69.6 were MALICIOUS (CVE-2026-33634). 0.69.3 is known-safe.
+  GITLEAKS_IMAGE: "zricethezav/gitleaks:v8.24.2"
+  SEMGREP_IMAGE: "semgrep/semgrep:1.100.0"
+  TRIVY_IMAGE: "aquasec/trivy:0.69.3"
+  HADOLINT_IMAGE: "hadolint/hadolint:v2.12.0-debian"
+  NODE_IMAGE: "node:22-alpine"
+  BUILDKIT_IMAGE: "moby/buildkit:v0.20.0-rootless"
+  COSIGN_HOST_IMAGE: "alpine:3.22"
+  ZAP_IMAGE: "ghcr.io/zaproxy/zaproxy:2.17.0"
+
+  # --- App image ---
+  IMAGE_NAME: "$CI_REGISTRY_IMAGE/juice-shop"
+  IMAGE_TAG: "$CI_COMMIT_SHORT_SHA"
+
+  # --- Trivy settings ---
+  TRIVY_CACHE_DIR: ".trivycache/"
+  TRIVY_NO_PROGRESS: "true"
+
+  GIT_DEPTH: "20"
+
+# Run on MRs, on the default branch, and on manual runs. No duplicate
+# branch + MR pipelines (saves minutes).
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "web"
+
+stages:
+  - prepare
+  - scan
+  - build
+  - image-scan
+  - dast
+  - sign
+
+default:
+  interruptible: true
+
+# ---------------------------------------------------------------------
+# Reusable rule sets
+# ---------------------------------------------------------------------
+.gate_all:            # every pipeline; blocking only in enforce mode
+  rules:
+    - if: $ENFORCE_GATES == "true"
+      allow_failure: false
+    - when: on_success
+      allow_failure: true
+
+.gate_main:           # default branch / manual runs only; blocking in enforce mode
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: never
+    - if: $ENFORCE_GATES == "true"
+      allow_failure: false
+    - when: on_success
+      allow_failure: true
+
+.main_only:           # default branch / manual runs only; always a real failure
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: never
+    - when: on_success
+
+.trivy:
+  image:
+    name: $TRIVY_IMAGE
+    entrypoint: [""]
+  cache:
+    key: trivy-db
+    paths: [.trivycache/]
+
+# ---------------------------------------------------------------------
+# SANDBOX CANARY — proves the runner sandbox holds. Every probe must FAIL
+# to get out; if one succeeds, the job fails and the pipeline stops.
+# (Uses if/then, not "! cmd": with `set -e`, a "! cmd" line never fails.)
+# ---------------------------------------------------------------------
+sandbox-canary:
+  stage: prepare
+  image: alpine:3.22
+  needs: []
+  script:
+    - |
+      fail() { echo "FAIL: $1"; exit 1; }
+      if wget -T 5 -q -O- --header 'Metadata: true' 'http://169.254.169.254/metadata/instance?api-version=2021-02-01' >/dev/null 2>&1; then fail "Azure IMDS (cloud metadata) is reachable"; fi
+      echo "OK: cloud metadata blocked"
+      if wget -T 5 -q -O- 'http://168.63.129.16/?comp=versions' >/dev/null 2>&1; then fail "Azure WireServer is reachable"; fi
+      echo "OK: Azure WireServer blocked"
+      if [ -S /var/run/docker.sock ]; then fail "Docker socket is mounted in the job"; fi
+      echo "OK: no Docker socket"
+      if [ -n "${VAULT_TOKEN:-}${DEFECTDOJO_TOKEN:-}" ]; then fail "secrets visible in this pipeline"; fi
+      echo "OK: no secrets exposed"
+      nslookup gitlab.com >/dev/null || fail "DNS broken (egress guard too strict)"
+      echo "OK: DNS works"
+      echo "Sandbox canary passed"
+
+# ---------------------------------------------------------------------
+# PREPARE — Juice Shop may not commit a lockfile; SCA needs one
+# ---------------------------------------------------------------------
+lockfile:
+  stage: prepare
+  image: $NODE_IMAGE
+  script:
+    - |
+      NPM_FLAGS="--package-lock-only --ignore-scripts --no-audit --no-fund"
+      for d in . frontend; do
+        if [ ! -f "$d/package.json" ] || [ -f "$d/package-lock.json" ]; then continue; fi
+        echo "Generating lockfile in $d (no install scripts are executed)"
+        if ! (cd "$d" && npm install $NPM_FLAGS); then
+          # Angular projects often have peer-dependency conflicts that crash npm's
+          # resolver ("Cannot read properties of null (reading 'edgesOut')").
+          echo "Retrying $d with --legacy-peer-deps"
+          if ! (cd "$d" && npm install $NPM_FLAGS --legacy-peer-deps); then
+            echo "WARNING: could not resolve dependencies in $d - it will NOT be covered by SCA"
+          fi
+        fi
+      done
+  artifacts:
+    paths:
+      - package-lock.json
+      - frontend/package-lock.json
+    expire_in: 1 day
+
+# ---------------------------------------------------------------------
+# SCAN — source-level checks (run on every pipeline, in parallel)
+# ---------------------------------------------------------------------
+secrets-gitleaks:            # OWASP CICD-SEC-6: credential hygiene
+  stage: scan
+  extends: .gate_all
+  needs: []
+  image:
+    name: $GITLEAKS_IMAGE
+    entrypoint: [""]
+  script:
+    - gitleaks dir . --redact --report-format json --report-path gitleaks.json --exit-code 1
+  artifacts:
+    when: always
+    paths: [gitleaks.json]
+    expire_in: 30 days
+
+sast-semgrep:                # SAST: injection, XSS, insecure code patterns
+  stage: scan
+  needs: []
+  image: $SEMGREP_IMAGE
+  variables:
+    GIT_DEPTH: "0"           # baseline mode needs the MR's base commit in the history
+  # Gate policy ("don't make it worse"):
+  #  - default branch: full scan, report only (legacy findings never block)
+  #  - merge requests in enforce mode: only findings NEW in the MR block it
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $ENFORCE_GATES == "true"
+      allow_failure: false
+    - when: on_success
+      allow_failure: true
+  script:
+    - |
+      BASELINE=""
+      if [ -n "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-}" ]; then
+        BASELINE="--baseline-commit $CI_MERGE_REQUEST_DIFF_BASE_SHA"
+        echo "MR pipeline: reporting only findings introduced by this merge request"
+      else
+        echo "Full scan: reporting all findings (report only)"
+      fi
+      semgrep scan --config p/javascript --config p/typescript --config p/nodejsscan $BASELINE --sarif --output semgrep.sarif .
+      if grep -Eq '"level": *"(error|warning)"' semgrep.sarif; then
+        echo "SAST findings at warning level or above - see semgrep.sarif"; exit 1
+      fi
+  artifacts:
+    when: always
+    paths: [semgrep.sarif]
+    expire_in: 30 days
+
+sca-trivy:                   # SCA + SBOM: vulnerable npm dependencies
+  stage: scan
+  extends: [.trivy, .gate_all]
+  needs: [lockfile]
+  script:
+    - trivy fs --format cyclonedx --output sbom-source.cdx.json .
+    - trivy fs --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --format json --output trivy-fs.json --exit-code 1 .
+  artifacts:
+    when: always
+    paths: [sbom-source.cdx.json, trivy-fs.json]
+    expire_in: 30 days
+
+dockerfile-hadolint:         # Dockerfile best practices
+  stage: scan
+  extends: .gate_all
+  needs: []
+  image:
+    name: $HADOLINT_IMAGE
+    entrypoint: [""]
+  script:
+    - hadolint --format json --failure-threshold error Dockerfile > hadolint.json || rc=$?
+    - cat hadolint.json
+    - exit ${rc:-0}
+  artifacts:
+    when: always
+    paths: [hadolint.json]
+    expire_in: 30 days
+
+iac-trivy-config:            # IaC / misconfiguration scan (Dockerfile, k8s, etc.)
+  stage: scan
+  extends: [.trivy, .gate_all]
+  needs: []
+  script:
+    - trivy config --severity HIGH,CRITICAL --format json --output trivy-config.json --exit-code 1 .
+  artifacts:
+    when: always
+    paths: [trivy-config.json]
+    expire_in: 30 days
+
+# ---------------------------------------------------------------------
+# BUILD — rootless BuildKit: no privileged Docker-in-Docker, no docker.sock
+# ---------------------------------------------------------------------
+build-image:
+  stage: build
+  extends: .main_only
+  needs: []
+  interruptible: false
+  tags: [builder]            # runs only on the protected "builder" runner
+  image:
+    name: $BUILDKIT_IMAGE
+    entrypoint: [""]
+  variables:
+    BUILDKITD_FLAGS: --oci-worker-no-process-sandbox
+  before_script:
+    - mkdir -p ~/.docker
+    - |
+      AUTH=$(printf '%s:%s' "$CI_REGISTRY_USER" "$CI_REGISTRY_PASSWORD" | base64 | tr -d '\n')
+      echo "{\"auths\":{\"$CI_REGISTRY\":{\"auth\":\"$AUTH\"}}}" > ~/.docker/config.json
+  script:
+    - |
+      buildctl-daemonless.sh build \
+        --frontend dockerfile.v0 \
+        --local context=. --local dockerfile=. \
+        --output type=image,name=$IMAGE_NAME:$IMAGE_TAG,push=true \
+        --metadata-file metadata.json
+    # Capture the immutable digest: everything downstream uses image@sha256:...
+    - |
+      DIGEST=$(grep -o '"containerimage.digest": *"[^"]*"' metadata.json | grep -o 'sha256:[a-f0-9]*')
+      echo "IMAGE_REF=$IMAGE_NAME@$DIGEST" > build.env
+      cat build.env
+  artifacts:
+    reports:
+      dotenv: build.env
+
+# ---------------------------------------------------------------------
+# IMAGE SCAN — CVEs in the built image + image SBOM
+# ---------------------------------------------------------------------
+image-scan-trivy:
+  stage: image-scan
+  extends: [.trivy, .gate_main]
+  needs: [build-image]
+  variables:
+    TRIVY_USERNAME: $CI_REGISTRY_USER
+    TRIVY_PASSWORD: $CI_REGISTRY_PASSWORD
+  script:
+    - trivy image --format cyclonedx --output sbom-image.cdx.json "$IMAGE_REF"
+    - trivy image --severity HIGH,CRITICAL --ignore-unfixed --format json --output trivy-image.json --exit-code 1 "$IMAGE_REF"
+  artifacts:
+    when: always
+    paths: [sbom-image.cdx.json, trivy-image.json]
+    expire_in: 30 days
+
+# ---------------------------------------------------------------------
+# DAST — attack the running app with ZAP baseline (passive scan)
+# ---------------------------------------------------------------------
+dast-zap:
+  stage: dast
+  extends: .gate_main
+  needs: [build-image]
+  image: $ZAP_IMAGE
+  services:
+    - name: $IMAGE_NAME:$IMAGE_TAG
+      alias: juiceshop
+  script:
+    - |
+      echo "Waiting for Juice Shop to start..."
+      for i in $(seq 1 60); do
+        (curl -sf http://juiceshop:3000 >/dev/null 2>&1 || wget -qO- http://juiceshop:3000 >/dev/null 2>&1) && break
+        sleep 5
+      done
+    - mkdir -p /zap/wrk
+    # -I = warnings don't fail the job. Add a rules file (-c zap-rules.tsv)
+    # to promote specific alerts to FAIL when you move to enforce mode.
+    - zap-baseline.py -t http://juiceshop:3000 -J zap.json -r zap.html -I || rc=$?
+    - cp /zap/wrk/zap.json /zap/wrk/zap.html "$CI_PROJECT_DIR"/ || true
+    - exit ${rc:-0}
+  artifacts:
+    when: always
+    paths: [zap.json, zap.html]
+    expire_in: 30 days
+
+# ---------------------------------------------------------------------
+# SIGN — keyless Cosign (GitLab.com OIDC -> Sigstore) + SBOM attestation
+# OWASP CICD-SEC-9: artifact integrity. In enforce mode, only images
+# that passed the scans reach this job.
+# ---------------------------------------------------------------------
+sign-image:
+  stage: sign
+  extends: .main_only
+  needs: [build-image, image-scan-trivy, dast-zap]
+  image: $COSIGN_HOST_IMAGE
+  id_tokens:
+    SIGSTORE_ID_TOKEN:
+      aud: sigstore
+  variables:
+    COSIGN_YES: "true"
+  script:
+    - apk add --no-cache cosign
+    - cosign login "$CI_REGISTRY" -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD"
+    - cosign sign "$IMAGE_REF"
+    - cosign attest --type cyclonedx --predicate sbom-image.cdx.json "$IMAGE_REF"
+    # Prove it: verify the signature was made by THIS project's pipeline
+    - |
+      cosign verify "$IMAGE_REF" \
+        --certificate-identity-regexp "^${CI_SERVER_URL}/${CI_PROJECT_PATH}//" \
+        --certificate-oidc-issuer "$CI_SERVER_URL" > cosign-verify.json
+  artifacts:
+    paths: [cosign-verify.json]
+    expire_in: 30 days

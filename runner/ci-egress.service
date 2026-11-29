@@ -1,0 +1,18 @@
+# Install: copy to /etc/systemd/system/ci-egress.service and ci-egress.sh to
+# /usr/local/sbin/ci-egress.sh (chmod 755), then:
+#   sudo systemctl daemon-reload && sudo systemctl enable --now ci-egress
+# PartOf=docker.service re-applies the rules whenever Docker restarts.
+
+[Unit]
+Description=CI sandbox egress guard (block cloud metadata from job containers)
+After=docker.service
+Requires=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ci-egress.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

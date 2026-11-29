@@ -1,0 +1,22 @@
+# Never commit credentials or local runner state
+*.pem
+*.key
+id_*
+config.toml
+.env
+*.tfstate*
+
+# Scanner output (summarised in docs/results.md instead)
+*.sarif
+gitleaks.json
+trivy-*.json
+hadolint.json
+zap.json
+zap.html
+*.cdx.json
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

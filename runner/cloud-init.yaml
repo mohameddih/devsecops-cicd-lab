@@ -1,0 +1,22 @@
+#cloud-config
+# Bootstrap for the GitLab Runner VM (Ubuntu 24.04 LTS).
+# Paste into "Custom data" when creating the VM.
+#
+# Do NOT put runner tokens here: cloud-init custom data is exposed through
+# the cloud metadata endpoint, which any process on the VM can query.
+# Runners are registered manually over SSH (see register-runners.md).
+
+package_update: true
+package_upgrade: true
+packages:
+  - docker.io
+  - curl
+  - nftables
+runcmd:
+  # 4 GB swap: the frontend build of the target app is memory-hungry
+  - fallocate -l 4G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+  - echo '/swapfile none swap sw 0 0' >> /etc/fstab
+  - systemctl enable --now docker
+  # Official GitLab Runner package repository
+  - curl -fsSL https://packages.gitlab.com/install/repositories/runner/gitlab-runner/script.deb.sh | bash
+  - apt-get install -y gitlab-runner
